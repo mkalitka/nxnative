@@ -19,9 +19,26 @@ workflows:
           done
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          if ! xcrun --sdk iphoneos metal -v; then
+          probe=$(mktemp -d)
+          printf '%s\n' 'kernel void probe() {}' > "$probe/check.metal"
+          check_metal() {
+            xcrun --sdk iphoneos metal -c "$probe/check.metal" -o "$probe/check.air" &&
+              xcrun --sdk iphoneos metallib "$probe/check.air" -o "$probe/check.metallib"
+          }
+          if ! check_metal; then
             xcodebuild -downloadComponent MetalToolchain
-            xcrun --sdk iphoneos metal -v
+            xcrun --kill-cache
+            if ! check_metal; then
+              component=$(xcodebuild -showComponent MetalToolchain)
+              printf '%s\n' "$component"
+              asset=$(printf '%s\n' "$component" | sed -n 's/^[[:space:]]*Asset Path: //p' | tail -1)
+              test -d "$asset"
+              image=$(find "$asset" -name '*.dmg' -type f | head -1)
+              test -f "$image"
+              hdiutil attach -readonly -nobrowse "$image"
+              xcrun --kill-cache
+              check_metal
+            fi
           fi
           df -h "$CM_BUILD_DIR"
           available_kib=$(df -Pk "$CM_BUILD_DIR" | awk 'NR == 2 {print $4}')
