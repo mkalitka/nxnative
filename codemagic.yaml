@@ -6,14 +6,14 @@ workflows:
     environment:
       xcode: "27.2"
       groups:
-        - botw_inputs
+        - nxnative
     scripts:
       - name: Check build environment and input configuration
         script: |
           set -euo pipefail
           for name in MEGA_BASE_URL MEGA_UPDATE_URL MEGA_DLC1_URL MEGA_DLC2_URL MEGA_KEYS_URL; do
             if [[ -z "${!name:-}" ]]; then
-              echo "Missing Codemagic secret: $name (group botw_inputs)" >&2
+              echo "Missing Codemagic secret: $name (group nxnative)" >&2
               exit 1
             fi
           done
