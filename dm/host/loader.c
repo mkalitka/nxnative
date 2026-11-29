@@ -8,6 +8,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <limits.h>
+#include <math.h>
+#include <stdatomic.h>
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
@@ -417,6 +419,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "TEXT_END")) m->text_end = v;
         else if (!strcmp(key, "RO_OFF")) m->ro_off = v;
         else if (!strcmp(key, "DATA_OFF")) m->data_off = v;
+        else if (!strcmp(key, "CAMERA_ASPECT")) m->camera_aspect = v == 1;
         else if (!strcmp(key, "FPS_STATE_OFF")) m->fps_state_off = v;
         else if (!strcmp(key, "RENDER_SCALE")) m->render_scale_max = (uint32_t)v;
         else if (!strcmp(key, "MOVIE_NATIVE_COLOR_KEYS")) m->movie_native_color_keys = v == 1;
@@ -483,9 +486,49 @@ int dm_fps_step_max;   // the largest step the stubs give the game (STEP_MAX in 
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
+// Drawable notifications may arrive before preload, and preload precedes launcher
+// environment settings on iOS. Keep the shape independently, but do not enable the
+// hook until dm_fps_state_apply runs immediately before the guest starts.
+static pthread_mutex_t g_aspect_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic(uint8_t *) g_aspect_state;
+static float g_aspect_drawable;
+static int g_aspect_enabled;
+static void aspect_publish_locked(void) {
+    uint8_t *state = atomic_load_explicit(&g_aspect_state, memory_order_relaxed);
+    if (!state) return;
+    float ratio = g_aspect_enabled ? g_aspect_drawable : 0;
+    uint32_t bits; memcpy(&bits, &ratio, sizeof bits);
+    atomic_store_explicit((_Atomic uint32_t *)(void *)(state + 0xa0), bits, memory_order_release);
+}
+void dm_game_aspect_drawable(double width, double height) {
+    if (!(width > 0 && height > 0) || !isfinite(width) || !isfinite(height)) return;
+    double ratio = width / height;
+    // An ordinary/narrower display retains the game's original framing and bars.
+    float wide = isfinite(ratio) && ratio > 16.0 / 9.0 && ratio <= 8.0 ? (float)ratio : 0;
+    pthread_mutex_lock(&g_aspect_mu);
+    if (g_aspect_drawable != wide) { g_aspect_drawable = wide; aspect_publish_locked(); }
+    pthread_mutex_unlock(&g_aspect_mu);
+}
+float dm_game_aspect(void) {
+    uint8_t *state = atomic_load_explicit(&g_aspect_state, memory_order_acquire);
+    if (!state) return 0;
+    uint32_t bits = atomic_load_explicit((_Atomic uint32_t *)(void *)(state + 0xa4), memory_order_acquire);
+    float ratio; memcpy(&ratio, &bits, sizeof ratio);
+    // Not the desired value: the guest publishes this only after writing the
+    // camera, including 0 after restoring the game's own ratio.
+    return ratio;
+}
 static void install_fps_state(module_t *m) {
     if (m->fps_state_off + 0x40 > m->size || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
+    if (m->camera_aspect && !strcmp(m->name, "main") &&
+        !strcmp(m->build_id, "cd57b23fa4bbad65803d9788c01821ee")) {
+        if (m->size - m->fps_state_off < 0xa8) die("%s: camera aspect state out of range", m->name);
+        pthread_mutex_lock(&g_aspect_mu);
+        atomic_store_explicit(&g_aspect_state, dm_fps_state, memory_order_release);
+        aspect_publish_locked();
+        pthread_mutex_unlock(&g_aspect_mu);
+    }
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
 }
@@ -514,7 +557,7 @@ void dm_fps_state_apply(void) {
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
     // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9
     const char *as = getenv("DM_SCREEN_ASPECT");
-    if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // 0: 16:9; auto: the iOS front end resolves it to the screen's shape (a Mac window has none)
+    if (as && *as && strcmp(as, "0") && strcmp(as, "auto") && strcmp(as, "wide")) {   // 0: 16:9; auto: the iOS front end resolves it to the screen's shape (a Mac window has none)
         char *end; float a = strtof(as, &end);
         if (end == as || *end || !(a >= 1.3f && a < 1.77f)) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as);
         else {
@@ -546,6 +589,10 @@ void dm_fps_state_apply(void) {
             LOG("%s: screen shape %.3f: output 1920x%u, layout 1280x%u (DM_SCREEN_ASPECT; only builds with screen-shape stubs follow it)", g_fps_mod, a, oh, lh);
         }
     }
+    pthread_mutex_lock(&g_aspect_mu);
+    g_aspect_enabled = as && !strcmp(as, "wide");
+    aspect_publish_locked();
+    pthread_mutex_unlock(&g_aspect_mu);
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
 }

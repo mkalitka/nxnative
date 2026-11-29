@@ -44,6 +44,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_link_latch.h"
 #include "nvn_present_history.h"
 #include "nvn_timestamp.h"
+#include "nvn_aspect.h"
 #include "nvn_pso_ds.h"
 #include "msl_image.h"
 #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
@@ -3821,6 +3822,10 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
+__attribute__((weak)) void dm_game_aspect_drawable(double width, double height) { (void)width; (void)height; }
+__attribute__((weak)) float dm_game_aspect(void) { return 0; }
+static uint64_t g_aspect_canvas, g_aspect_last_canvas;
+static NSUInteger g_aspect_canvas_w, g_aspect_canvas_h, g_aspect_last_w, g_aspect_last_h;
 static int g_red_once[183];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
@@ -21800,10 +21805,32 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     else if (g_dss_dirty || cur_ds_pass != g_pass.serial) { cur_ds = dss_get(g_pass.hd, g_pass.hs); cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
     if (cur_ds != g_enc_dss) { enc_r_dss(en, cur_ds); g_enc_dss = cur_ds; }
     NSUInteger tw = g_pass.tw, th = g_pass.th;
+    double aspect_x = 1, aspect_y = 1;
+    double effective_aspect = dm_game_aspect();
+    if (effective_aspect > 0 && R.rt.n > 0 && R.rt.color[0] && !g_pass.hd &&
+        g_pass.cfmt[0] == MTLPixelFormatRGB10A2Unorm &&
+        nvn_aspect_canvas_candidate(tw, th, R.rt.has_cview[0] ? R.rt.cview[0].base_level : 0, 0, 1)) {
+        g_aspect_last_canvas = R.rt.color[0]->serial;
+        g_aspect_last_w = tw; g_aspect_last_h = th;
+        if (tw == g_aspect_canvas_w && th == g_aspect_canvas_h) g_aspect_canvas = g_aspect_last_canvas;
+        if (g_aspect_last_canvas == g_aspect_canvas) {
+            int scene_picture = 0, tid = (int)(S.tex[1][0] & 0xfffff);
+            os_unfair_lock_lock(&g_rmu);
+            if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) {
+                const tex_t *t = &g_treg[tid].t;
+                scene_picture = t->d.width >= 320 && t->d.height &&
+                    fabs((double)t->d.width / t->d.height * 9 / 16 - 1) < 0.02 && mtl_tex_gpu_owned(t->serial);
+            }
+            os_unfair_lock_unlock(&g_rmu);
+            if (nvn_aspect_ui_draw(1, dw ? dw->count : di ? di->count : 0, scene_picture))
+                nvn_aspect_ui_scale(effective_aspect, &aspect_x, &aspect_y);
+        }
+    }
     {
         int pos_far = pr->sh[0] && pr->sh[0]->rf.pos_far && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];
         int vp_oll = vp_origin_ll();
         unsigned ed_need = g_ed_dirty | (~g_ed.ok & ED_ALL_DYN);
+        if (effective_aspect > 0) ed_need |= ED_VP | ED_SC;
         if (pos_far != g_ed.pos_far) ed_need |= ED_BIAS | ED_CLIP;
         if (vp_oll != g_ed.vp_oll) ed_need |= ED_VP;
         if (g_queue_origin_ll != g_ed.q_oll) ed_need |= ED_WIND;
@@ -21818,6 +21845,10 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
             // Viewport / scissor (clamped within the target size)
             if (ed_need & ED_VP) {
                 MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
+                if (aspect_x != 1 || aspect_y != 1) {
+                    nvn_aspect_rect a = nvn_aspect_ui_rect((nvn_aspect_rect){v.originX, v.originY, v.width, v.height}, tw, th, aspect_x, aspect_y);
+                    v.originX = a.x; v.originY = a.y; v.width = a.w; v.height = a.h;
+                }
                 if (vp_oll) { v.originY += v.height; v.height = -v.height; }   // the viewport command's recording device origin
                 // Viewport swizzle: NEGATIVE_Y negates clip y, the same as the viewport flipped about its centre; facing is decided after it on the GPU as in Metal, so the winding stays.
                 // Other swizzles (axis exchanges, negated x / z / w) are no viewport change and are drawn unswizzled
@@ -21830,7 +21861,9 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
             if (ed_need & ED_SC) {
                 MTLScissorRect sc = {0, 0, tw, th};
                 if (R.has_sc && !S.rast_discard) {   // raster state cannot suppress vertex storage writes
-                    long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y <= 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
+                    nvn_aspect_rect a = nvn_aspect_ui_rect((nvn_aspect_rect){R.sc.x, R.sc.y, R.sc.w, R.sc.h}, tw, th, aspect_x, aspect_y);
+                    long x0 = MAX(lround(a.x), 0), y0 = MAX(lround(a.y), 0);
+                    long x1 = lround(a.x + a.w), y1 = lround(a.y + a.h);
                     if (x1 > (long)tw) x1 = tw; if (y1 > (long)th) y1 = th;
                     if (x1 <= x0 || y1 <= y0) { PD("Z %llu draw skipped: empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw, (unsigned long)th); return; }
                     sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
@@ -25641,13 +25674,18 @@ static MTLViewport present_viewport(double pw, double ph, double dw, double dh) 
 static _Atomic uint64_t g_layer_shape, g_screen_shape;   // w | h << 32, 0 = none
 void mtl_present_layer(uint32_t w, uint32_t h) { atomic_store(&g_layer_shape, (uint64_t)w | (uint64_t)h << 32); }
 void mtl_present_screen(uint32_t w, uint32_t h) { atomic_store(&g_screen_shape, (uint64_t)w | (uint64_t)h << 32); }
-static void present_shape(id<MTLTexture> src, const int crop[4], double *w, double *h) {
+static void present_source_shape(id<MTLTexture> src, const int crop[4], double *w, double *h) {
     uint64_t v = atomic_load(&g_screen_shape);
     double sr = v ? (double)(uint32_t)v / (double)(v >> 32) : 0;
     if (v && crop && crop[2] > 0 && crop[3] > 0 && fabs(((double)crop[2] / crop[3]) / sr - 1) < 0.01) { *w = crop[2]; *h = crop[3]; return; }
     if (v && fabs(((double)src.width / src.height) / sr - 1) < 0.01) { *w = src.width; *h = src.height; return; }
     v = atomic_load(&g_layer_shape);
     *w = v ? (double)(uint32_t)v : 1920; *h = v ? (double)(v >> 32) : 1080;
+}
+static void present_shape(id<MTLTexture> src, const int crop[4], double *w, double *h) {
+    present_source_shape(src, crop, w, h);
+    float aspect = dm_game_aspect();
+    if (aspect > 0) *w = *h * aspect;
 }
 // Picture Fill on the Mac (DM_PICTURE_FIT=fill; on iOS front_ios.m sizes the view larger than the screen instead):
 // the picture covers the whole drawable and its edges are cropped, narrowing the source rectangle r to the drawable's
@@ -26285,8 +26323,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     if (!src) { RED_ONCE(8, "present texture could not get an MTLTexture"); return 0; }
     // The picture's shape for the front end's layout (front.h front_picture_shape): reported when its width / height changes by more than 0.1 %, not on a size change of the same
     // shape (1280x720 handheld, 1920x1080 docked)
-    { static double last; double w, h; present_shape(src, crop, &w, &h); double a = w / h;
-      if (fabs(a - last) > last * 0.001) { last = a; MLOG("present: picture shape %.0fx%.0f (%.3f:1) for the front end's layout", w, h, a); front_picture_shape((int)w, (int)h); } }
+    { static double last; static float last_camera; double w, h; present_source_shape(src, crop, &w, &h); double a = w / h;
+      float camera = dm_game_aspect();
+      if (fabs(a - last) > last * 0.001 || camera != last_camera) { last = a; last_camera = camera; MLOG("present: picture shape %.0fx%.0f (%.3f:1) for the front end's layout", w, h, a); front_picture_shape((int)w, (int)h); } }
     // A texture made on first resolution joins the residency set (res_add), which a submission commits; a window texture presented before any submission has used it was still
     // outside the committed set when the display command buffer sampled it. Super Smash Bros. Ultimate presents its window texture in its first frames before drawing into it:
     // the display queue page-faulted (kIOGPUCommandBufferCallbackErrorPageFault) and macOS then ignored every later command buffer of the process, so the window stayed pink
@@ -27117,6 +27156,11 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
     // and resolved on the present thread a window texture holding the CPU's data in a pool the CPU can write was uploaded there and aborted the host (t_nvn, whose window textures
     // nothing draws into, since c06d1e79 stopped a sliver of another span from making them the GPU's)
     if (!ev_val && on_sub_thread()) { tex_mtl(t); if (tex_from_storage(t)) up_flush(); }
+    if (on_sub_thread() && g_aspect_last_canvas && dm_game_aspect() > 0 && t->serial != g_aspect_last_canvas) {
+        g_aspect_canvas = g_aspect_last_canvas;
+        g_aspect_canvas_w = g_aspect_last_w;
+        g_aspect_canvas_h = g_aspect_last_h;
+    }
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
     link_sync();
     {   // Test switch DM_TEST_LINK_STALL=start seconds,duration seconds: counting from the first present, pause the display link at that point (imitating the display link not calling back while in the foreground) and release it when the duration is up. For verifying the fallback; not set in the product
