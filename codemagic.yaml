@@ -1,0 +1,93 @@
+workflows:
+  botw-unsigned:
+    name: BOTW 1.9.0 ultrawide (unsigned, separate data)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: "27.2"
+      groups:
+        - botw_inputs
+    scripts:
+      - name: Check build environment and input configuration
+        script: |
+          set -euo pipefail
+          for name in MEGA_BASE_URL MEGA_UPDATE_URL MEGA_DLC1_URL MEGA_DLC2_URL MEGA_KEYS_URL; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing Codemagic secret: $name (group botw_inputs)" >&2
+              exit 1
+            fi
+          done
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          if ! xcrun --sdk iphoneos metal -v; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun --sdk iphoneos metal -v
+          fi
+          df -h "$CM_BUILD_DIR"
+          available_kib=$(df -Pk "$CM_BUILD_DIR" | awk 'NR == 2 {print $4}')
+          if (( available_kib < 64 * 1024 * 1024 )); then
+            echo "Need at least 64 GiB available before downloading BOTW." >&2
+            exit 1
+          fi
+      - name: Install build dependencies
+        script: |
+          set -euo pipefail
+          brew install python@3.13 xcodegen zstd glslang spirv-cross
+          brew install --cask megacmd-app
+          if ! dotnet --list-sdks | grep -q '^10\.'; then
+            brew install --cask dotnet-sdk
+          fi
+          "$(brew --prefix python@3.13)/bin/python3.13" -m venv "$CM_BUILD_DIR/.botw-venv"
+          "$CM_BUILD_DIR/.botw-venv/bin/python" -m pip install lz4 'capstone>=5,<6' fonttools nsz zbic backports.zstd
+      - name: Download and build BOTW
+        script: |
+          set -euo pipefail
+          umask 077
+          inputs=$(mktemp -d "${TMPDIR%/}/botw-inputs.XXXXXXXX")
+          trap 'rm -rf "$inputs"' EXIT
+          mkdir -p "$inputs/game" "$inputs/keys" "$CM_BUILD_DIR/output"
+          download() {
+            local label="$1" url="$2" dest="$3"
+            local log="$inputs/mega.log"
+            if ! mega-get "$url" "$dest" >"$log" 2>&1; then
+              if grep -Eiq 'quota|bandwidth' "$log"; then
+                echo "MEGA transfer quota exceeded while downloading $label." >&2
+              else
+                echo "MEGA download failed for $label. Check that the full link works, including its decryption key." >&2
+              fi
+              return 1
+            fi
+          }
+          download keys "$MEGA_KEYS_URL" "$inputs/keys"
+          test -s "$inputs/keys/prod.keys"
+          download base "$MEGA_BASE_URL" "$inputs/game"
+          download update "$MEGA_UPDATE_URL" "$inputs/game"
+          download DLC1 "$MEGA_DLC1_URL" "$inputs/game"
+          download DLC2 "$MEGA_DLC2_URL" "$inputs/game"
+          export DM_SEPARATE_AOC=YES
+          export PATH="$CM_BUILD_DIR/.botw-venv/bin:$PATH"
+          python scripts/build_ipa_from_nsp.py "$inputs/game" \
+            -k "$inputs/keys/prod.keys" --platform ios --package v1114112 \
+            --romfs separate --work-dir "$CM_BUILD_DIR/.botw-build" \
+            -o "$CM_BUILD_DIR/output/BOTW.ipa"
+      - name: Prepare separate game data
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          test -s .botw-build/extract/v1114112/RomFS.img
+          test -d .botw-build/aoc
+          set -- .botw-build/aoc/*.img
+          if [[ "$#" -ne 2 || ! -s "$1" || ! -s "$2" ]]; then
+            echo "Expected two DLC images." >&2
+            exit 1
+          fi
+          mkdir -p output/aoc
+          cp "$@" output/aoc/
+          cd output
+          shasum -a 256 ../.botw-build/extract/v1114112/RomFS.img | awk '{print $1 "  romfs.img"}' > romfs.sha256
+          split -b 1024m -a 3 ../.botw-build/extract/v1114112/RomFS.img romfs.img.part-
+    artifacts:
+      - output/BOTW.ipa
+      - output/romfs.img.part-*
+      - output/romfs.sha256
+      - output/aoc/*.img
