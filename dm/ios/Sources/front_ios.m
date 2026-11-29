@@ -646,7 +646,7 @@ static void front_ios_audio_channels(AVAudioSession *s) {
 }
 void front_ios_audio_session(void) {
     AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
-    if (![s setCategory:AVAudioSessionCategoryPlayback error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
+    if (![s setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
     [s setPreferredSampleRate:48000 error:nil];
     if (![s setPreferredIOBufferDuration:0.005 error:&e]) LOG("[RED] audio session I/O buffer duration could not be set: %s", e.localizedDescription.UTF8String);
     g_session_off = ![s setActive:YES error:&e];
@@ -660,8 +660,13 @@ int dm_ios_output_channels(void) { return (int)AVAudioSession.sharedInstance.out
 // Real audio output is suspended (the silent sink paces the game) while the app is in the background or another audio session has interrupted ours (Siri, an alarm, a call).
 // Without the interruption observer the AudioUnits stayed "started" while iOS no longer called them, and a game waiting for its buffers back lost its sound until restart.
 // All of this runs on the main queue, like the scene callbacks
-static int g_audio_bg, g_audio_intr;
-static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr); }
+static int g_audio_bg, g_audio_intr, g_audio_other;
+static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr || g_audio_other); }
+static void front_ios_audio_other(const char *why) {
+    int on = AVAudioSession.sharedInstance.secondaryAudioShouldBeSilencedHint;
+    if (on != g_audio_other) LOG("audio session: another app's audio %s (%s): the game's sound %s", on ? "plays" : "stopped", why, on ? "muted" : "back");
+    g_audio_other = on;
+}
 static BOOL front_ios_same_outputs(NSArray<AVAudioSessionPortDescription *> *previous, NSArray<AVAudioSessionPortDescription *> *current) {
     if (previous.count != current.count) return NO;
     for (NSUInteger i = 0; i < current.count; i++) {
@@ -672,6 +677,10 @@ static BOOL front_ios_same_outputs(NSArray<AVAudioSessionPortDescription *> *pre
 }
 static void front_ios_audio_watch(void) {
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:AVAudioSessionSilenceSecondaryAudioHintNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        (void)n; front_ios_audio_other("hint"); front_ios_audio_apply();
+    }];
+    front_ios_audio_other("start"); front_ios_audio_apply();
     [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         NSUInteger type = [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue], reason = [n.userInfo[AVAudioSessionInterruptionReasonKey] unsignedIntegerValue];
         if (type == AVAudioSessionInterruptionTypeBegan) { LOG("audio session: interrupted (reason %lu)", (unsigned long)reason); g_audio_intr = 1; }
