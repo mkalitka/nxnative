@@ -1,0 +1,118 @@
+workflows:
+  wonder-unsigned:
+    name: Super Mario Bros. Wonder 1.2.1 (unsigned, separate data)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/.wonder-build/shader/ios
+    environment:
+      xcode: "27.2"
+      groups:
+        - nxnative
+    scripts:
+      - name: Check build environment and input configuration
+        script: |
+          set -euo pipefail
+          for name in MEGA_WONDER_BASE_URL MEGA_WONDER_UPDATE_URL MEGA_KEYS_URL; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing Codemagic secret: $name (group nxnative)" >&2
+              exit 1
+            fi
+          done
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          probe=$(mktemp -d)
+          printf '%s\n' 'kernel void probe() {}' > "$probe/check.metal"
+          check_metal() {
+            xcrun --sdk iphoneos metal -c "$probe/check.metal" -o "$probe/check.air" &&
+              xcrun --sdk iphoneos metallib "$probe/check.air" -o "$probe/check.metallib"
+          }
+          if ! check_metal; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun --kill-cache
+            if ! check_metal; then
+              component=$(xcodebuild -showComponent MetalToolchain)
+              printf '%s\n' "$component"
+              asset=$(printf '%s\n' "$component" | sed -n 's/^[[:space:]]*Asset Path: //p' | tail -1)
+              test -d "$asset"
+              image=$(find "$asset" -name '*.dmg' -type f | head -1)
+              test -f "$image"
+              hdiutil attach -readonly -nobrowse "$image"
+              xcrun --kill-cache
+              check_metal
+            fi
+          fi
+          df -h "$CM_BUILD_DIR"
+          available_kib=$(df -Pk "$CM_BUILD_DIR" | awk 'NR == 2 {print $4}')
+          if (( available_kib < 32 * 1024 * 1024 )); then
+            echo "Need at least 32 GiB available before downloading Wonder." >&2
+            exit 1
+          fi
+      - name: Install build dependencies
+        script: |
+          set -euo pipefail
+          brew install python@3.13 xcodegen zstd glslang spirv-cross
+          brew install --cask megacmd-app
+          if ! dotnet --list-sdks | grep -q '^10\.'; then
+            brew install --cask dotnet-sdk
+          fi
+          "$(brew --prefix python@3.13)/bin/python3.13" -m venv "$CM_BUILD_DIR/.wonder-venv"
+          "$CM_BUILD_DIR/.wonder-venv/bin/python" -m pip install lz4 'capstone>=5,<6' fonttools nsz zbic backports.zstd
+      - name: Download and build Wonder
+        script: |
+          set -euo pipefail
+          umask 077
+          inputs=$(mktemp -d "${TMPDIR%/}/wonder-inputs.XXXXXXXX")
+          trap 'rm -rf "$inputs"' EXIT
+          mkdir -p "$inputs/game" "$inputs/keys" "$CM_BUILD_DIR/output"
+          download() {
+            local label="$1" url="$2" dest="$3"
+            local log="$inputs/mega.log"
+            if ! mega-get "$url" "$dest" >"$log" 2>&1; then
+              if grep -Eiq 'quota|bandwidth' "$log"; then
+                echo "MEGA transfer quota exceeded while downloading $label." >&2
+              else
+                echo "MEGA download failed for $label. Check that the full link works, including its decryption key." >&2
+              fi
+              return 1
+            fi
+          }
+          download keys "$MEGA_KEYS_URL" "$inputs/keys"
+          test -s "$inputs/keys/prod.keys"
+          download base "$MEGA_WONDER_BASE_URL" "$inputs/game"
+          download update "$MEGA_WONDER_UPDATE_URL" "$inputs/game"
+          export PATH="$CM_BUILD_DIR/.wonder-venv/bin:$PATH"
+          python scripts/build_ipa_from_nsp.py "$inputs/game" \
+            -k "$inputs/keys/prod.keys" --platform ios --package v327680 \
+            --romfs separate --work-dir "$CM_BUILD_DIR/.wonder-build" \
+            -o "$CM_BUILD_DIR/output/Wonder.ipa"
+      - name: Package IPA and game data separately
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          ".wonder-venv/bin/python" - <<'PY'
+          import hashlib
+          from pathlib import Path
+          from zipfile import ZIP_STORED, ZipFile
+
+          output = Path("output")
+          ipa = output / "Wonder.ipa"
+          work = Path(".wonder-build")
+          romfs = work / "extract" / "v327680" / "RomFS.img"
+          for path in (ipa, romfs):
+              if path.stat().st_size == 0:
+                  raise SystemExit(f"Empty build output: {path}")
+
+          with romfs.open("rb") as image:
+              digest = hashlib.file_digest(image, "sha256").hexdigest()
+
+          with ZipFile(output / "Wonder-unsigned-ipa.zip", "w", ZIP_STORED, allowZip64=True) as archive:
+              archive.write(ipa, ipa.name)
+          with ZipFile(output / "Wonder-romfs.zip", "w", ZIP_STORED, allowZip64=True) as archive:
+              archive.write(romfs, "romfs.img")
+              archive.writestr("romfs.sha256", f"{digest}  romfs.img\n")
+          PY
+    artifacts:
+      - output/Wonder-unsigned-ipa.zip
+      - output/Wonder-romfs.zip
