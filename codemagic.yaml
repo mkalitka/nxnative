@@ -90,25 +90,37 @@ workflows:
             -k "$inputs/keys/prod.keys" --platform ios --package v1114112 \
             --romfs separate --work-dir "$CM_BUILD_DIR/.botw-build" \
             -o "$CM_BUILD_DIR/output/BOTW.ipa"
-      - name: Prepare separate game data
+      - name: Package IPA and game data separately
         script: |
           set -euo pipefail
           cd "$CM_BUILD_DIR"
-          du -sh .botw-build/shader/ios
-          test -s .botw-build/extract/v1114112/RomFS.img
-          test -d .botw-build/aoc
-          set -- .botw-build/aoc/*.img
-          if [[ "$#" -ne 2 || ! -s "$1" || ! -s "$2" ]]; then
-            echo "Expected two DLC images." >&2
-            exit 1
-          fi
-          mkdir -p output/aoc
-          cp "$@" output/aoc/
-          cd output
-          shasum -a 256 ../.botw-build/extract/v1114112/RomFS.img | awk '{print $1 "  romfs.img"}' > romfs.sha256
-          split -b 1024m -a 3 ../.botw-build/extract/v1114112/RomFS.img romfs.img.part-
+          ".botw-venv/bin/python" - <<'PY'
+          import hashlib
+          from pathlib import Path
+          from zipfile import ZIP_STORED, ZipFile
+
+          output = Path("output")
+          ipa = output / "BOTW.ipa"
+          work = Path(".botw-build")
+          romfs = work / "extract" / "v1114112" / "RomFS.img"
+          for path in (ipa, romfs):
+              if path.stat().st_size == 0:
+                  raise SystemExit(f"Empty build output: {path}")
+          dlc = sorted((work / "aoc").glob("*.img"))
+          if len(dlc) != 2 or any(path.stat().st_size == 0 for path in dlc):
+              raise SystemExit("Expected two nonempty DLC images.")
+
+          with romfs.open("rb") as image:
+              digest = hashlib.file_digest(image, "sha256").hexdigest()
+
+          with ZipFile(output / "BOTW-unsigned-ipa.zip", "w", ZIP_STORED, allowZip64=True) as archive:
+              archive.write(ipa, ipa.name)
+          with ZipFile(output / "BOTW-romfs.zip", "w", ZIP_STORED, allowZip64=True) as archive:
+              archive.write(romfs, "romfs.img")
+              archive.writestr("romfs.sha256", f"{digest}  romfs.img\n")
+              for path in dlc:
+                  archive.write(path, f"aoc/{path.name}")
+          PY
     artifacts:
-      - output/BOTW.ipa
-      - output/romfs.img.part-*
-      - output/romfs.sha256
-      - output/aoc/*.img
+      - output/BOTW-unsigned-ipa.zip
+      - output/BOTW-romfs.zip
